@@ -7,7 +7,7 @@ import com.example.bookstock.modules.vision.ScannedSpine
 /**
  * モジュール3: 巻数突合・セット判定モジュール (Kotlin版)
  * 仕様書: docs/03_set_matcher.md
- * 
+ *
  * 通常コンプ判定に加え、
  * ・「B」（非初版・重版の帯付き）のみでの全巻コンプ判定
  * ・「BS」（初版かつ帯付き）のみでの全巻コンプ判定
@@ -36,11 +36,19 @@ data class MatchedSeriesStatus(
 )
 
 class SetMatcher {
+    companion object {
+        fun normalizeTitleKey(t: String): String {
+            return t.replace(Regex("[（(].*?[）)]"), "").replace("\\s+".toRegex(), "").lowercase()
+        }
+    }
+
     private val knownSeries = mapOf(
         "天は赤い河のほとり" to 16,
         "はいからさんが通る" to 4,
         "不毛地帯" to 5,
         "竜馬がゆく" to 8,
+        "三国志" to 8,
+        "指輪物語" to 10,
         "獣の奏者" to 4,
         "燃えよ剣" to 2,
         "機動戦士ガンダムさん" to 23,
@@ -50,18 +58,21 @@ class SetMatcher {
     fun match(
         scannedBooks: List<ScannedSpine>,
         stockProvider: StockProvider,
-        decisionResult: DecisionResult? = null
+        decisionsByKey: Map<String, DecisionResult> = emptyMap()
     ): List<MatchedSeriesStatus> {
-        val grouped = scannedBooks.groupBy { normalize(it.title) }
+        val grouped = scannedBooks.groupBy { normalizeTitleKey(it.title) }
 
-        return grouped.map { (_, books) ->
+        return grouped.map { (normKey, books) ->
             val displayTitle = books.first().title
-            val storeVols = books.map { it.volume }.distinct()
-            val storeObiVols = books.filter { it.hasObi }.map { it.volume }.distinct()
-            
-            val stockVols = stockProvider.getOwnedVolumesByTitle(displayTitle)
-            val stockBVols = stockProvider.getOwnedVolumesByCondition(displayTitle, "B")
-            val stockBSVols = stockProvider.getOwnedVolumesByCondition(displayTitle, "BS")
+            val storeVols = sortVolumes(books.mapNotNull { VolumeUtils.normalizeVolume(it.volume) }.distinct())
+            val storeObiVols = sortVolumes(books.filter { it.hasObi }.mapNotNull { VolumeUtils.normalizeVolume(it.volume) }.distinct())
+
+            val stockVols = sortVolumes(stockProvider.getOwnedVolumesByTitle(displayTitle))
+            val stockBVols = sortVolumes(stockProvider.getOwnedVolumesByCondition(displayTitle, "B"))
+            val stockBSVols = sortVolumes(stockProvider.getOwnedVolumesByCondition(displayTitle, "BS"))
+
+            val seriesDecision = decisionsByKey[normKey]
+            val formatHint = books.firstNotNullOfOrNull { it.formatHint?.takeIf { f -> f.isNotBlank() } }
 
             evaluate(
                 title = displayTitle,
@@ -70,7 +81,8 @@ class SetMatcher {
                 stockVols = stockVols,
                 stockBVols = stockBVols,
                 stockBSVols = stockBSVols,
-                decisionResult = decisionResult
+                decisionResult = seriesDecision,
+                formatHint = formatHint
             )
         }.sortedByDescending {
             when {
@@ -82,6 +94,19 @@ class SetMatcher {
         }
     }
 
+    private fun sortVolumes(vols: List<String>): List<String> {
+        return vols.sortedWith(
+            compareBy<String> {
+                when (it) {
+                    "上" -> -3
+                    "中" -> -2
+                    "下" -> -1
+                    else -> it.toIntOrNull() ?: Int.MAX_VALUE
+                }
+            }.thenBy { it }
+        )
+    }
+
     private fun evaluate(
         title: String,
         storeVols: List<String>,
@@ -89,11 +114,12 @@ class SetMatcher {
         stockVols: List<String>,
         stockBVols: List<String>,
         stockBSVols: List<String>,
-        decisionResult: DecisionResult? = null
+        decisionResult: DecisionResult? = null,
+        formatHint: String? = null
     ): MatchedSeriesStatus {
-        val norm = normalize(title)
-        val knownTotal = knownSeries.entries.find { norm.contains(normalize(it.key)) }?.value
-        val formatType = decisionResult?.formatType
+        val norm = normalizeTitleKey(title)
+        val knownTotal = knownSeries.entries.find { norm.contains(normalizeTitleKey(it.key)) }?.value
+        val formatType = decisionResult?.formatType ?: formatHint
 
         // 上下巻の特別判定
         if (storeVols.contains("上") || stockVols.contains("上") || storeVols.contains("下") || stockVols.contains("下")) {
@@ -137,11 +163,12 @@ class SetMatcher {
             )
         }
 
-        val allVols = (storeVols + stockVols).distinct()
+        val allVols = sortVolumes((storeVols + stockVols).distinct())
         val maxNumeric = allVols.mapNotNull { it.toIntOrNull() }.maxOrNull() ?: 1
 
         val decisionTotal = decisionResult?.totalVolumes
-        val total = decisionTotal ?: (knownTotal ?: maxNumeric)
+        // knownSeries にある定番作品は knownTotal、未知作品は Decision-1 の判定巻数（それも無ければ店頭・在庫の最大値）
+        val total = maxOf(knownTotal ?: decisionTotal ?: maxNumeric, maxNumeric)
 
         // 完結ステータスの判定
         val status = decisionResult?.completionStatus
@@ -152,7 +179,7 @@ class SetMatcher {
             when {
                 status.contains("完結済み") -> {
                     isCompleted = true
-                    noteText = "全${total}巻完結 (Decision-1確認)"
+                    noteText = "全${total}巻完結 (Decision-1判定)"
                 }
                 status.contains("更新停止") -> {
                     isCompleted = true
@@ -177,7 +204,7 @@ class SetMatcher {
             }
         } else {
             isCompleted = knownTotal != null
-            noteText = if (knownTotal != null) "全${knownTotal}巻完結" else "推定最大${total}巻"
+            noteText = if (knownTotal != null) "全${knownTotal}巻完結" else "確認済み最大${total}巻"
         }
 
         // 不足巻数の算出
@@ -191,11 +218,7 @@ class SetMatcher {
         }
 
         val storeSet = storeVols.toSet()
-        var storeComp = isCompleted && (1..total).all { storeSet.contains(it.toString()) }
-        if (decisionResult?.isStoreComplete == true && isCompleted && missing.isEmpty()) {
-            storeComp = true
-        }
-
+        val storeComp = isCompleted && (1..total).all { storeSet.contains(it.toString()) }
         val mergedComp = isCompleted && missing.isEmpty()
 
         // ----------------------------------------------------
@@ -204,12 +227,10 @@ class SetMatcher {
         val requiredVols = (1..total).map { it.toString() }
 
         // ①「B」（非初版・重版の帯付き）のみでの判定
-        // 自宅のB所持巻 ＋ 店頭の帯付き巻 を合体させて全巻揃うか
         val bMergedSet = (stockBVols + storeObiVols).toSet()
         val canCompB = isCompleted && requiredVols.isNotEmpty() && requiredVols.all { bMergedSet.contains(it) }
 
         // ②「BS」（初版帯付き）のみでの判定
-        // 自宅のBS所持巻だけで全巻揃っているか
         val bsStockSet = stockBSVols.toSet()
         val canCompBS = isCompleted && requiredVols.isNotEmpty() && requiredVols.all { bsStockSet.contains(it) }
 
@@ -232,9 +253,5 @@ class SetMatcher {
             note = noteText,
             decisionResult = decisionResult
         )
-    }
-
-    private fun normalize(t: String): String {
-        return t.replace(Regex("[（(].*?[）)]"), "").replace("\\s+".toRegex(), "").lowercase()
     }
 }

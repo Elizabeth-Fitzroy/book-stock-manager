@@ -1,6 +1,7 @@
 package com.example.bookstock.modules.stock
 
 import android.util.Log
+import com.example.bookstock.modules.matcher.VolumeUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -86,6 +87,24 @@ class StockProvider(
                         throw Exception(errMsg)
                     }
                     val jsonStr = response.body?.string() ?: ""
+                    
+                    // P-Master の 841〜855行目（指輪物語など）を確認用に追加取得
+                    try {
+                        val pMasterUrl = "https://sheets.googleapis.com/v4/spreadsheets/$spreadsheetId/values/P-Master!A841:Z855"
+                        val pReq = Request.Builder().url(pMasterUrl).addHeader("Authorization", "Bearer $accessToken").build()
+                        client.newCall(pReq).execute().use { pRes ->
+                            if (pRes.isSuccessful) {
+                                val pJson = pRes.body?.string() ?: ""
+                                Log.d("BookStockDebug", "=== P-Master A841:Z855 ===")
+                                Log.d("BookStockDebug", pJson)
+                            } else {
+                                Log.w("BookStockDebug", "P-Master 取得失敗: ${pRes.code} ${pRes.message}")
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w("BookStockDebug", "P-Master 取得例外: ${e.message}")
+                    }
+
                     parseSheetsApiJson(jsonStr)
                 }
             } else {
@@ -147,17 +166,45 @@ class StockProvider(
     }
 
     /**
+     * 巻数のソート用優先度数値を計算
+     * 1巻 -> 1, 2巻 -> 2, "上" -> 901, "中" -> 902, "下" -> 903, "外伝" -> 999
+     */
+    private fun getVolumeSortOrder(vol: String?): Int {
+        if (vol.isNullOrBlank()) return 1000
+        val v = vol.trim()
+        val num = v.toIntOrNull()
+        if (num != null) return num
+        return when {
+            v.contains("上") -> 901
+            v.contains("中") -> 902
+            v.contains("下") -> 903
+            v.contains("外伝") -> 999
+            else -> 1000
+        }
+    }
+
+    /**
      * キーワード（書名・シリーズ名・ISBN・著者）による高速検索
+     * タイトル順 ＋ 巻数昇順（1巻から最終巻まで綺麗に整列）でソートして返します
      */
     fun searchByKeyword(query: String): List<StockItem> {
-        if (query.isBlank()) return items.take(100)
-        val q = query.trim().lowercase()
-        return items.filter { item ->
-            item.title.lowercase().contains(q) ||
-            item.seriesTitle.lowercase().contains(q) ||
-            item.isbn.contains(q) ||
-            item.publisher.lowercase().contains(q)
+        val filtered = if (query.isBlank()) {
+            items
+        } else {
+            val q = query.trim().lowercase()
+            items.filter { item ->
+                item.title.lowercase().contains(q) ||
+                item.seriesTitle.lowercase().contains(q) ||
+                item.isbn.contains(q) ||
+                item.publisher.lowercase().contains(q)
+            }
         }
+
+        return filtered.sortedWith(
+            compareBy<StockItem> { it.title }
+                .thenBy { getVolumeSortOrder(it.volume) }
+                .thenBy { it.volume ?: "" }
+        ).take(if (query.isBlank()) 100 else 300)
     }
 
     /**
@@ -167,13 +214,15 @@ class StockProvider(
         if (titleOrSeries.isBlank()) return emptyList()
         val q = normalizeTitle(titleOrSeries)
 
-        return items.filter { item ->
+        val matchedItems = items.filter { item ->
             val normTitle = normalizeTitle(item.title)
             val normSeries = normalizeTitle(item.seriesTitle)
-            val match = normTitle.contains(q) || q.contains(normTitle) ||
+            val match = (normTitle.isNotEmpty() && (normTitle.contains(q) || q.contains(normTitle))) ||
                         (normSeries.isNotEmpty() && (normSeries.contains(q) || q.contains(normSeries)))
             match && item.totalCount > 0 && item.volume != null
-        }.mapNotNull { it.volume }.distinct().sorted()
+        }
+        Log.d("BookStockDebug", "getOwnedVolumesByTitle('$titleOrSeries', q='$q') -> matched ${matchedItems.size} items: ${matchedItems.map { "${it.title}[vol=${it.volume}, cnt=${it.totalCount}]" }}")
+        return matchedItems.mapNotNull { VolumeUtils.normalizeVolume(it.volume) }.distinct().sorted()
     }
 
     /**
@@ -190,7 +239,7 @@ class StockProvider(
                         (normSeries.isNotEmpty() && (normSeries.contains(q) || q.contains(normSeries)))
             val count = item.conditionCounts[conditionKey] ?: 0
             match && count > 0 && item.volume != null
-        }.mapNotNull { it.volume }.distinct().sorted()
+        }.mapNotNull { VolumeUtils.normalizeVolume(it.volume) }.distinct().sorted()
     }
 
     /**
@@ -243,6 +292,9 @@ class StockProvider(
         // 0:仕入れID, 1:ISBN, 2:著者, 3:シリーズ, 4:書名, 5:Subtitle, 6:コンディション, ..., 10:ステータス
         for (i in 1 until rows.size) {
             val cols = rows[i]
+            if (i in 1060..1070) {
+                Log.d("BookStockDebug", "Ledger[$i]: cols=$cols")
+            }
             if (cols.all { it.isBlank() }) {
                 blankRows++
                 continue
@@ -274,23 +326,56 @@ class StockProvider(
                 condition = "D"
             }
 
-            val volume = extractVolume(title, subTitle)
+            // タイトルと巻数の決定
+            var resolvedTitle = cleanTitleForGroup(title)
+            var resolvedVolume = extractVolume(title, subTitle)
+            var resolvedSubTitle = subTitle
+
+            // seriesTitle から巻数を分離する汎用ロジック
+            // 条件を全て満たす場合のみ seriesTitle を「作品名 + 通し番号」として扱う
+            val seriesMatch = Regex("^(.+?)\\s*0?(\\d{1,2})$").find(seriesTitle.trim())
+            if (seriesMatch != null) {
+                val seriesBase = seriesMatch.groupValues[1].trim()
+                val seriesVolStr = seriesMatch.groupValues[2]
+                val seriesVolNum = seriesVolStr.toIntOrNull()
+
+                // 汎用判定（全AND条件）
+                val isValidSplit = seriesVolNum != null
+                    && seriesVolNum in 1..99                           // 条件2: 1〜99の範囲（22XXの"22"など3桁以上を除外）
+                    && seriesBase.length >= 2                           // 条件5: seriesBase が2文字以上
+                    && !seriesBase.first().isDigit()                   // 条件3: seriesBase が数字で始まらない（"1Q84"→"1Q"を防ぐ）
+                    && !seriesBase.endsWith("文庫")                    // レーベル略称（"獣文庫"等）を除外
+                    && cleanTitleForGroup(seriesBase) != cleanTitleForGroup(title) // 条件4: title と実質同一でない
+
+                if (isValidSplit) {
+                    resolvedTitle = seriesBase
+                    resolvedVolume = seriesVolNum.toString()
+                    if (resolvedSubTitle.isBlank()) {
+                        resolvedSubTitle = title // "1.旅の仲間 上1" などをサブタイトルへ
+                    }
+                }
+            }
+
+            if (title.contains("獣の奏者") || seriesTitle.contains("獣の奏者") || subTitle.contains("獣の奏者") ||
+                title.contains("指輪") || seriesTitle.contains("指輪")) {
+                Log.d("BookStockDebug", "Ledger行: title='$title', sub='$subTitle', series='$seriesTitle' -> resolvedTitle='$resolvedTitle', resolvedVol='$resolvedVolume', sub='$resolvedSubTitle'")
+            }
 
             rawRows.add(
                 RawLedgerRow(
                     isbn = isbn,
                     author = author,
                     seriesTitle = seriesTitle,
-                    title = title,
-                    subTitle = subTitle,
+                    title = resolvedTitle,
+                    subTitle = resolvedSubTitle,
                     condition = condition,
                     status = status,
-                    volume = volume
+                    volume = resolvedVolume
                 )
             )
         }
 
-        // 書名 + 巻数（またはシリーズ名 + 巻数）ごとに集約
+        // 作品名 + 巻数ごとに集約
         val grouped = rawRows.groupBy {
             val baseTitle = cleanTitleForGroup(it.title)
             val vol = it.volume ?: ""
@@ -358,9 +443,8 @@ class StockProvider(
     }
 
     private fun cleanTitleForGroup(title: String): String {
-        return title
-            .replace(Regex("\\s*0?\\d+\\s*(?:巻|話)?$"), "")
-            .replace(Regex("\\s*(?:上|下|中)巻?$"), "")
+        return VolumeUtils.cleanTitleForGroup(title)
+            .replace(Regex("\\s*外伝.*$"), "")
             .trim()
     }
 
@@ -369,21 +453,51 @@ class StockProvider(
     }
 
     private fun extractVolume(title: String, subTitle: String): String? {
+        val cleanT = title.trim()
+
+        // 1. 書名（title）の末尾数字を最優先（例: "三国志 01" -> "1", "獣の奏者 1" -> "1"）
+        val titleNumMatch = Regex("(?:第)?\\s*0?(\\d+)\\s*(?:巻|話)?$").find(cleanT)
+        if (titleNumMatch != null) {
+            return VolumeUtils.normalizeVolume(titleNumMatch.groupValues[1])
+        }
+
+        // 2. 外伝の判定（例: "獣の奏者 外伝" -> "外伝"）
+        if (cleanT.contains("外伝") || subTitle.contains("外伝")) {
+            return "外伝"
+        }
+
+        // 3. 上下中巻の判定
         val text = "$title $subTitle"
         if (Regex("[（(]?上[）)]?$").containsMatchIn(title) || text.contains("上巻")) return "上"
         if (Regex("[（(]?下[）)]?$").containsMatchIn(title) || text.contains("下巻")) return "下"
         if (Regex("[（(]?中[）)]?$").containsMatchIn(title) || text.contains("中巻")) return "中"
 
-        // "海の闇、月の影 02" や "獣の奏者 1" 等の末尾数字
+        // 4. 書名（title）内の漢数字末尾（例: "三国志 一" -> "1"）
+        val titleKanjiMatch = Regex("[（(]?([一二三四五六七八九十]+)[）)]?$").find(cleanT)
+        if (titleKanjiMatch != null) {
+            return VolumeUtils.normalizeVolume(titleKanjiMatch.groupValues[1])
+        }
+
+        // 5. ローマ数字（Ⅰ〜Ⅻ、I〜XII）の検出
+        val romanRegex = Regex("(?:[（(［\\[【<＜]?([ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ])[）)］\\]】>＞]?|(?:^|\\s|[（(])(III|II|IV|VIII|VII|VI|IX|XII|XI|X|V|I)(?:$|\\s|[）)巻話]))")
+        val romanMatch = romanRegex.find(text)
+        if (romanMatch != null) {
+            val matchedRoman = romanMatch.groupValues[1].ifEmpty { romanMatch.groupValues[2] }
+            val normalized = VolumeUtils.normalizeVolume(matchedRoman)
+            if (normalized != null) return normalized
+        }
+
+        // 6. title+subTitle の末尾数字または途中の巻数表現
         val numMatch = Regex("(?:第)?\\s*0?(\\d+)\\s*(?:巻|話)?$").find(text)
             ?: Regex("(?:第)?\\s*0?(\\d+)\\s*(?:巻|話)").find(text)
-        if (numMatch != null) return numMatch.groupValues[1]
+        if (numMatch != null) return VolumeUtils.normalizeVolume(numMatch.groupValues[1])
 
+        // 7. text 全体の漢数字
         val kanjiMatch = Regex("[（(]?([一二三四五六七八九十]+)[）)]?$").find(text)
         if (kanjiMatch != null) {
-            val map = mapOf("一" to "1", "二" to "2", "三" to "3", "四" to "4", "五" to "5", "六" to "6", "七" to "7", "八" to "8", "九" to "9", "十" to "10")
-            return map[kanjiMatch.groupValues[1]] ?: kanjiMatch.groupValues[1]
+            return VolumeUtils.normalizeVolume(kanjiMatch.groupValues[1])
         }
+
         return null
     }
 

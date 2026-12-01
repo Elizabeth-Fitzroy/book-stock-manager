@@ -2,13 +2,17 @@ package com.example.bookstock
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Bundle
-import android.provider.MediaStore
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -21,7 +25,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -32,16 +38,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import com.example.bookstock.modules.market.DirectMarketPrice
+import androidx.core.content.FileProvider
 import com.example.bookstock.modules.market.MarketResearcher
+import com.example.bookstock.modules.market.MarketSearchLinks
 import com.example.bookstock.modules.matcher.MatchedSeriesStatus
 import com.example.bookstock.modules.matcher.SetMatcher
 import com.example.bookstock.modules.stock.GoogleAuthHelper
 import com.example.bookstock.modules.stock.TokenResult
 import com.example.bookstock.modules.stock.StockItem
 import com.example.bookstock.modules.stock.StockProvider
+import com.example.bookstock.modules.vision.GeminiModelInfo
 import com.example.bookstock.modules.vision.ShelfAnalyzer
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.io.File
+import java.io.FileOutputStream
 
 class MainActivity : ComponentActivity() {
     private val stockProvider = StockProvider()
@@ -55,6 +66,7 @@ class MainActivity : ComponentActivity() {
         val prefs = getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
         shelfAnalyzer.apiKey = prefs.getString("gemini_api_key", "") ?: ""
         shelfAnalyzer.modelName = prefs.getString("gemini_model_name", "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite"
+        shelfAnalyzer.fallbackModelName = prefs.getString("gemini_fallback_model_name", "gemini-3.5-flash-lite") ?: "gemini-3.5-flash-lite"
         shelfAnalyzer.enableDecisionPrecheck = prefs.getBoolean("use_gemini_decision", true)
 
         setContent {
@@ -68,13 +80,15 @@ class MainActivity : ComponentActivity() {
                         shelfAnalyzer = shelfAnalyzer,
                         setMatcher = setMatcher,
                         marketResearcher = marketResearcher,
-                        onSaveConfig = { key, model, useDecision ->
+                        onSaveConfig = { key, model, fallbackModel, useDecision ->
                             shelfAnalyzer.apiKey = key
                             shelfAnalyzer.modelName = model
+                            shelfAnalyzer.fallbackModelName = fallbackModel
                             shelfAnalyzer.enableDecisionPrecheck = useDecision
                             prefs.edit()
                                 .putString("gemini_api_key", key)
                                 .putString("gemini_model_name", model)
+                                .putString("gemini_fallback_model_name", fallbackModel)
                                 .putBoolean("use_gemini_decision", useDecision)
                                 .apply()
                         }
@@ -87,7 +101,7 @@ class MainActivity : ComponentActivity() {
 
 data class CardDisplayItem(
     val match: MatchedSeriesStatus,
-    val market: DirectMarketPrice?
+    val links: MarketSearchLinks
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -97,7 +111,7 @@ fun MainScreen(
     shelfAnalyzer: ShelfAnalyzer,
     setMatcher: SetMatcher,
     marketResearcher: MarketResearcher,
-    onSaveConfig: (String, String, Boolean) -> Unit
+    onSaveConfig: (String, String, String, Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -110,6 +124,7 @@ fun MainScreen(
     var showSettingsDialog by remember { mutableStateOf(false) }
 
     var displayCards by remember { mutableStateOf<List<CardDisplayItem>>(emptyList()) }
+    var lastShareImageUri by remember { mutableStateOf<Uri?>(null) }
 
     var searchQuery by remember { mutableStateOf("") }
     var searchResults by remember { mutableStateOf<List<StockItem>>(emptyList()) }
@@ -218,38 +233,36 @@ fun MainScreen(
         syncStockData()
     }
 
-    // カメラ撮影後の解析処理（Decision-1 前処理 ＋ Flash 背表紙解析）
+    // カメラ撮影後の解析処理（メインAPI 背表紙読み取り → Decision-1 作品判定 → 在庫突合）
     val processBitmap: (Bitmap) -> Unit = { bitmap ->
+        // 外部アプリ（Googleレンズ/Gemini等）へいつでも共有できるよう直近画像を1枚キャッシュ保存
+        lastShareImageUri = saveShareBitmapToCache(context, bitmap)
+
         scope.launch {
             isLoading = true
-            loadingMessage = if (shelfAnalyzer.enableDecisionPrecheck) {
-                "Gemini Decision-1 高速判定 ＆ 背表紙解析中..."
-            } else {
-                "AIが背表紙を解析中..."
+            loadingMessage = "AIが背表紙を読み取り中..."
+            Log.d("BookStock", "画像解析開始: 幅=${bitmap.width}, 高さ=${bitmap.height}, Decision後処理=${shelfAnalyzer.enableDecisionPrecheck}")
+            val visionRes = shelfAnalyzer.analyzeShelf(bitmap) { progressMsg ->
+                scope.launch(Dispatchers.Main) {
+                    loadingMessage = progressMsg
+                }
             }
-            Log.d("BookStock", "画像解析開始: 幅=${bitmap.width}, 高さ=${bitmap.height}, Decision前処理=${shelfAnalyzer.enableDecisionPrecheck}")
-            val visionRes = shelfAnalyzer.analyzeShelf(bitmap)
             if (visionRes.isSuccess) {
                 val output = visionRes.getOrNull()
                 val scannedBooks = output?.spines ?: emptyList()
-                val decision = output?.decision
+                val decisionsByKey = output?.decisionsByKey ?: emptyMap()
 
-                Log.d("BookStock", "背表紙認識成功: ${scannedBooks.size} 冊検出, Decision=$decision")
-                loadingMessage = "在庫突合＆ダイレクト相場を取得中..."
-                val matches = setMatcher.match(scannedBooks, stockProvider, decision)
+                Log.d("BookStock", "背表紙認識成功: ${scannedBooks.size} 冊検出, Decision=${decisionsByKey.size}作品")
+                loadingMessage = "在庫突合＆検索リンクを生成中..."
+                val matches = setMatcher.match(scannedBooks, stockProvider, decisionsByKey)
 
                 val cards = matches.map { match ->
-                    val marketPrice = try {
-                        marketResearcher.fetchDirectMarketPrice(
-                            title = match.title,
-                            storeBuyCount = match.storeVolumes.size,
-                            isCompleteSet = match.canCompleteByStore || match.canCompleteByMerged || match.canCompleteByB || match.canCompleteByBS
-                        )
-                    } catch (e: Exception) {
-                        Log.e("BookStock", "相場取得エラー(${match.title}): ${e.message}")
-                        null
-                    }
-                    CardDisplayItem(match = match, market = marketPrice)
+                    val links = marketResearcher.buildSearchLinks(
+                        title = match.title,
+                        formatType = match.formatType,
+                        isCompleteSet = match.canCompleteByStore || match.canCompleteByMerged || match.canCompleteByB || match.canCompleteByBS
+                    )
+                    CardDisplayItem(match = match, links = links)
                 }
                 displayCards = cards
                 selectedTab = 0
@@ -262,12 +275,42 @@ fun MainScreen(
         }
     }
 
-    // カメラ起動ランチャー
-    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
-        if (bitmap != null) {
-            processBitmap(bitmap)
+    // フル解像度カメラ撮影用の一時ファイルとURI
+    var pendingPhotoFile by remember { mutableStateOf<File?>(null) }
+    var pendingPhotoUri by remember { mutableStateOf<Uri?>(null) }
+
+    // カメラ起動ランチャー（TakePicture によりフル解像度画像を取得）
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { isSuccess ->
+        val uri = pendingPhotoUri
+        val file = pendingPhotoFile
+        pendingPhotoUri = null
+        pendingPhotoFile = null
+
+        if (isSuccess && uri != null) {
+            val bitmap = loadCorrectedBitmap(context, uri, maxDimension = 2560)
+            file?.delete()
+            if (bitmap != null) {
+                processBitmap(bitmap)
+            } else {
+                Toast.makeText(context, "撮影した画像の読み込みに失敗しました", Toast.LENGTH_SHORT).show()
+            }
         } else {
+            file?.delete()
             Log.d("BookStock", "カメラ撮影がキャンセルされました")
+        }
+    }
+
+    // フル解像度カメラを起動する共通処理
+    val launchFullResCamera: () -> Unit = {
+        try {
+            val imageFile = File.createTempFile("shelf_", ".jpg", context.cacheDir)
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", imageFile)
+            pendingPhotoFile = imageFile
+            pendingPhotoUri = uri
+            cameraLauncher.launch(uri)
+        } catch (e: Exception) {
+            Log.e("BookStock", "カメラ一時ファイル作成エラー: ${e.message}", e)
+            Toast.makeText(context, "カメラの起動に失敗しました: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -275,22 +318,20 @@ fun MainScreen(
     val cameraPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
         if (isGranted) {
             Log.d("BookStock", "カメラ権限が付与されました。カメラを起動します。")
-            cameraLauncher.launch(null)
+            launchFullResCamera()
         } else {
             Log.e("BookStock", "カメラ権限が拒否されました")
             Toast.makeText(context, "カメラの使用権限が必要です", Toast.LENGTH_LONG).show()
         }
     }
 
-    // 画像ギャラリー選択ランチャー
+    // 画像ギャラリー選択ランチャー（回転補正・適切なリサイズを実施）
     val galleryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) {
-            try {
-                @Suppress("DEPRECATION")
-                val bitmap = MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
+            val bitmap = loadCorrectedBitmap(context, uri, maxDimension = 2560)
+            if (bitmap != null) {
                 processBitmap(bitmap)
-            } catch (e: Exception) {
-                Log.e("BookStock", "ギャラリー画像読み込みエラー: ${e.message}", e)
+            } else {
                 Toast.makeText(context, "画像の読み込みに失敗しました", Toast.LENGTH_SHORT).show()
             }
         }
@@ -334,7 +375,7 @@ fun MainScreen(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     icon = { Text("📸") },
-                    label = { Text("棚判定＆相場") }
+                    label = { Text("棚判定＆検索") }
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
@@ -365,7 +406,7 @@ fun MainScreen(
                             Button(
                                 onClick = {
                                     if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                                        cameraLauncher.launch(null)
+                                        launchFullResCamera()
                                     } else {
                                         cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                     }
@@ -384,6 +425,24 @@ fun MainScreen(
                             }
                         }
 
+                        if (lastShareImageUri != null) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    lastShareImageUri?.let { uri ->
+                                        val promptText = "写っている本の作品名と刊行形態（文庫、単行本、愛蔵版）を判定して、全何巻かとメルカリ・Amazonの相場を教えてください"
+                                        copyTextToClipboard(context, promptText)
+                                        Toast.makeText(context, "質問文をコピーしました。共有先(Googleレンズ/Gemini等)で貼り付けてください", Toast.LENGTH_LONG).show()
+                                        shareImageWithPrompt(context, uri, promptText)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF38BDF8))
+                            ) {
+                                Text("🔍 この画像＋質問文をGoogle等へ共有", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
                         Spacer(modifier = Modifier.height(14.dp))
 
                         if (displayCards.isEmpty()) {
@@ -394,7 +453,7 @@ fun MainScreen(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    "ブックオフの棚を撮影すると、\n作品名・全巻数・店頭巻・自宅在庫・\n帯付き(B/BS)判定・見込み利益が一瞬で出ます！\n(Gemini Decision-1 高速ガードレール対応)",
+                                    "ブックオフの棚を撮影すると、\n作品名・全巻数・店頭巻・自宅在庫・\n帯付き(B/BS)判定・精査リンクが一瞬で出ます！\n(メインAI認識 → Decision-1作品判定＋Google検索対応)",
                                     color = Color(0xFF94A3B8),
                                     fontSize = 13.sp,
                                     lineHeight = 20.sp
@@ -406,10 +465,23 @@ fun MainScreen(
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 items(displayCards) { card ->
-                                    ResultCardView(card = card, onOpenUrl = { url ->
-                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                        context.startActivity(intent)
-                                    })
+                                    ResultCardView(
+                                        card = card,
+                                        onCopyAndGoogleSearch = { queryText, searchUrl ->
+                                            copyTextToClipboard(context, queryText)
+                                            Toast.makeText(context, "コピー完了: $queryText", Toast.LENGTH_SHORT).show()
+                                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(searchUrl))
+                                            context.startActivity(intent)
+                                        },
+                                        onCopyOnly = { queryText ->
+                                            copyTextToClipboard(context, queryText)
+                                            Toast.makeText(context, "クリップボードにコピーしました:\n$queryText", Toast.LENGTH_SHORT).show()
+                                        },
+                                        onOpenUrl = { url ->
+                                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                                            context.startActivity(intent)
+                                        }
+                                    )
                                 }
                             }
                         }
@@ -474,13 +546,41 @@ fun MainScreen(
     if (showSettingsDialog) {
         var tempKey by remember { mutableStateOf(shelfAnalyzer.apiKey) }
         var tempModel by remember { mutableStateOf(shelfAnalyzer.modelName) }
+        var tempFallbackModel by remember { mutableStateOf(shelfAnalyzer.fallbackModelName) }
         var tempUseDecision by remember { mutableStateOf(shelfAnalyzer.enableDecisionPrecheck) }
+        var availableModels by remember { mutableStateOf<List<GeminiModelInfo>>(emptyList()) }
+        var isFetchingModels by remember { mutableStateOf(false) }
+        var modelFetchError by remember { mutableStateOf<String?>(null) }
+        var showAllModels by remember { mutableStateOf(false) }
+        var selectingForFallback by remember { mutableStateOf(false) }
+
+        val fetchModelsAction: (Boolean) -> Unit = { includeAll ->
+            scope.launch {
+                isFetchingModels = true
+                modelFetchError = null
+                val res = shelfAnalyzer.fetchAvailableModels(tempKey, includeLegacyAndSpecialized = includeAll)
+                isFetchingModels = false
+                if (res.isSuccess) {
+                    val list = res.getOrDefault(emptyList())
+                    availableModels = list
+                    if (list.isEmpty()) {
+                        modelFetchError = "対象モデルが見つかりませんでした（「すべて表示」をお試しください）"
+                    }
+                } else {
+                    modelFetchError = res.exceptionOrNull()?.message ?: "モデル一覧の取得に失敗しました"
+                }
+            }
+        }
 
         AlertDialog(
             onDismissRequest = { showSettingsDialog = false },
             title = { Text("アプリ設定") },
             text = {
-                Column {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                ) {
                     Text("Gemini APIキー:", fontSize = 12.sp)
                     OutlinedTextField(
                         value = tempKey,
@@ -489,7 +589,27 @@ fun MainScreen(
                         singleLine = true
                     )
                     Spacer(modifier = Modifier.height(10.dp))
-                    Text("AIモデル名 (背表紙認識):", fontSize = 12.sp)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("メインAIモデル:", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Button(
+                            onClick = { fetchModelsAction(showAllModels) },
+                            enabled = !isFetchingModels && tempKey.isNotBlank(),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))
+                        ) {
+                            Text(
+                                if (isFetchingModels) "取得中..." else "モデル一覧を取得",
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
                     OutlinedTextField(
                         value = tempModel,
                         onValueChange = { tempModel = it },
@@ -497,6 +617,128 @@ fun MainScreen(
                         placeholder = { Text("gemini-3.5-flash-lite") },
                         singleLine = true
                     )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("予備AIモデル (503混雑時の自動切替先):", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+                    Spacer(modifier = Modifier.height(4.dp))
+                    OutlinedTextField(
+                        value = tempFallbackModel,
+                        onValueChange = { tempFallbackModel = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = { Text("空欄で自動切替なし (例: gemini-3.5-flash-lite)") },
+                        singleLine = true
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Checkbox(
+                            checked = showAllModels,
+                            onCheckedChange = { checked ->
+                                showAllModels = checked
+                                if (tempKey.isNotBlank() && availableModels.isNotEmpty()) {
+                                    fetchModelsAction(checked)
+                                }
+                            }
+                        )
+                        Text("旧世代(1.5等)や画像生成系等もすべて表示", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                    }
+
+                    if (modelFetchError != null) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = modelFetchError ?: "",
+                            fontSize = 11.sp,
+                            color = Color(0xFFF87171)
+                        )
+                    }
+
+                    if (availableModels.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("タップ設定先:", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                            Button(
+                                onClick = { selectingForFallback = false },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (!selectingForFallback) Color(0xFF2563EB) else Color(0xFF334155)
+                                )
+                            ) {
+                                Text("メイン", fontSize = 11.sp)
+                            }
+                            Button(
+                                onClick = { selectingForFallback = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (selectingForFallback) Color(0xFF0D9488) else Color(0xFF334155)
+                                )
+                            ) {
+                                Text("予備(503用)", fontSize = 11.sp)
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            "候補 (${availableModels.size}件) - タップで選択:",
+                            fontSize = 11.sp,
+                            color = Color(0xFF94A3B8)
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 200.dp)
+                                .background(Color(0xFF0F172A), RoundedCornerShape(8.dp))
+                                .padding(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(availableModels) { model ->
+                                val isPrimary = tempModel.trim() == model.id
+                                val isFallback = tempFallbackModel.trim() == model.id
+                                val containerCol = when {
+                                    isPrimary -> Color(0xFF2563EB)
+                                    isFallback -> Color(0xFF0F766E)
+                                    else -> Color(0xFF1E293B)
+                                }
+                                Button(
+                                    onClick = {
+                                        if (selectingForFallback) {
+                                            tempFallbackModel = model.id
+                                        } else {
+                                            tempModel = model.id
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = containerCol),
+                                    shape = RoundedCornerShape(6.dp)
+                                ) {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        val prefix = buildString {
+                                            if (isPrimary) append("[メイン] ")
+                                            if (isFallback) append("[予備] ")
+                                        }
+                                        Text(
+                                            text = prefix + model.displayName,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White
+                                        )
+                                        Text(
+                                            text = model.id,
+                                            fontSize = 10.sp,
+                                            color = if (isPrimary || isFallback) Color(0xFFDBEAFE) else Color(0xFF94A3B8)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(14.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -508,8 +750,8 @@ fun MainScreen(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Column {
-                            Text("Gemini Decision-1 高速前処理", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                            Text("約0.15秒・トークン無料。全巻数・完結判定・刊行形態を事前確定し誤認識を防ぎます", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                            Text("Gemini Decision-1 作品情報判定", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            Text("メインAIの後処理として動作。入力のみ課金で認識全作品の全巻数(1〜255)・完結・形態を一括判定します", fontSize = 11.sp, color = Color(0xFF94A3B8))
                         }
                     }
 
@@ -558,7 +800,7 @@ fun MainScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    onSaveConfig(tempKey, tempModel, tempUseDecision)
+                    onSaveConfig(tempKey.trim(), tempModel.trim(), tempFallbackModel.trim(), tempUseDecision)
                     showSettingsDialog = false
                     Toast.makeText(context, "設定を保存しました", Toast.LENGTH_SHORT).show()
                 }) {
@@ -573,9 +815,14 @@ fun MainScreen(
 }
 
 @Composable
-fun ResultCardView(card: CardDisplayItem, onOpenUrl: (String) -> Unit) {
+fun ResultCardView(
+    card: CardDisplayItem,
+    onCopyAndGoogleSearch: (String, String) -> Unit,
+    onCopyOnly: (String) -> Unit,
+    onOpenUrl: (String) -> Unit
+) {
     val match = card.match
-    val market = card.market
+    val links = card.links
 
     val borderColor = when {
         match.canCompleteByBS -> Color(0xFFFBBF24) // 初版帯付きコンプ: ゴールド枠
@@ -680,46 +927,30 @@ fun ResultCardView(card: CardDisplayItem, onOpenUrl: (String) -> Unit) {
                     .background(Color(0xFF172554), RoundedCornerShape(8.dp))
                     .padding(10.dp)
             ) {
+                Text(
+                    "🔎 質問クエリ: ${links.googleQueryText}",
+                    fontSize = 11.sp,
+                    color = Color(0xFFCBD5E1)
+                )
+                Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("🛍️ メルカリ売切相場:", fontSize = 12.sp, color = Color(0xFFE2E8F0))
-                    Text(
-                        market?.mercariSoldPrice?.let { "約 ${String.format("%,d", it)} 円" } ?: "調査中...",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        color = Color(0xFFF87171)
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("📦 Amazon最安出品:", fontSize = 12.sp, color = Color(0xFFE2E8F0))
-                    Text(
-                        market?.amazonLowestPrice?.let { "${String.format("%,d", it)} 円" } ?: "調査中...",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        color = Color(0xFFFBBF24)
-                    )
-                }
-                if (market?.estimatedProfit != null) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    HorizontalDivider(color = Color(0xFF1E3A8A))
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    Button(
+                        onClick = { onCopyAndGoogleSearch(links.googleQueryText, links.googleSearchUrl) },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7))
                     ) {
-                        Text("💰 見込み純利益:", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color.White)
-                        Text(
-                            "+${String.format("%,d", market.estimatedProfit)} 円 (粗利 ${String.format("%.1f", market.profitMarginPercent ?: 0f)}%)",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp,
-                            color = Color(0xFF4ADE80)
-                        )
+                        Text("🌐 コピー＆Google検索", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = { onCopyOnly(links.googleQueryText) },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF93C5FD))
+                    ) {
+                        Text("📋 コピー", fontSize = 11.sp)
                     }
                 }
             }
@@ -731,23 +962,19 @@ fun ResultCardView(card: CardDisplayItem, onOpenUrl: (String) -> Unit) {
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                market?.mercariDetailUrl?.let { url ->
-                    Text(
-                        "［メルカリで精査］",
-                        color = Color(0xFF38BDF8),
-                        fontSize = 11.sp,
-                        modifier = Modifier.clickable { onOpenUrl(url) }
-                    )
-                }
+                Text(
+                    "［メルカリで精査］",
+                    color = Color(0xFF38BDF8),
+                    fontSize = 11.sp,
+                    modifier = Modifier.clickable { onOpenUrl(links.mercariDetailUrl) }
+                )
                 Spacer(modifier = Modifier.width(12.dp))
-                market?.amazonDetailUrl?.let { url ->
-                    Text(
-                        "［Amazonで精査］",
-                        color = Color(0xFFFBBF24),
-                        fontSize = 11.sp,
-                        modifier = Modifier.clickable { onOpenUrl(url) }
-                    )
-                }
+                Text(
+                    "［Amazonで精査］",
+                    color = Color(0xFFFBBF24),
+                    fontSize = 11.sp,
+                    modifier = Modifier.clickable { onOpenUrl(links.amazonDetailUrl) }
+                )
             }
         }
     }
@@ -773,28 +1000,49 @@ fun StockRowView(item: StockItem) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    item.title,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                    color = Color.White,
-                    modifier = Modifier.weight(1f)
-                )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        item.title,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = Color.White
+                    )
+                    if (!item.volume.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            item.volume,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = Color(0xFF38BDF8) // タイトルの右に同じ大きさで鮮明に表示
+                        )
+                    }
+                }
                 Text(
                     "在庫: ${item.totalCount}冊",
                     color = Color(0xFF34D399),
                     fontWeight = FontWeight.Bold,
-                    fontSize = 12.sp
+                    fontSize = 13.sp
                 )
             }
 
-            Spacer(modifier = Modifier.height(2.dp))
+            Spacer(modifier = Modifier.height(3.dp))
 
-            Text(
-                "${item.seriesTitle.takeIf { it.isNotEmpty() }?.let { "[$it] " } ?: ""}${item.volume?.let { "${it}巻 " } ?: ""}${item.publisher}",
-                fontSize = 11.sp,
-                color = Color(0xFF94A3B8)
-            )
+            val subDetails = buildList {
+                if (item.subTitle.isNotBlank()) add(item.subTitle)
+                if (item.seriesTitle.isNotBlank() && item.seriesTitle != item.title) add("[${item.seriesTitle}]")
+                if (item.publisher.isNotBlank()) add(item.publisher)
+            }.joinToString(" ・ ")
+
+            if (subDetails.isNotBlank()) {
+                Text(
+                    subDetails,
+                    fontSize = 11.sp,
+                    color = Color(0xFF94A3B8)
+                )
+            }
 
             Spacer(modifier = Modifier.height(6.dp))
 
@@ -848,5 +1096,98 @@ fun ConditionCountBadge(conditionKey: String, count: Int) {
             fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
         )
+    }
+}
+
+/**
+ * URIから画像を読み込み、EXIFの回転情報に従って正立させたうえで適切な解像度にデコードする
+ */
+private fun loadCorrectedBitmap(context: Context, uri: Uri, maxDimension: Int = 2560): Bitmap? {
+    return try {
+        val orientation = context.contentResolver.openInputStream(uri)?.use { stream ->
+            ExifInterface(stream).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } ?: ExifInterface.ORIENTATION_NORMAL
+
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, boundsOpts)
+        }
+
+        val maxSide = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
+        var sampleSize = 1
+        while (maxSide / (sampleSize * 2) >= maxDimension) {
+            sampleSize *= 2
+        }
+
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, decodeOpts)
+        } ?: return null
+
+        val degrees = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+
+        if (degrees == 0f) {
+            decoded
+        } else {
+            val matrix = Matrix().apply { postRotate(degrees) }
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (rotated != decoded) decoded.recycle()
+            rotated
+        }
+    } catch (e: Exception) {
+        Log.e("BookStock", "画像読み込み・回転補正エラー: ${e.message}", e)
+        null
+    }
+}
+
+/**
+ * 外部アプリ（Googleレンズ/Gemini等）共有用に、直近画像を1枚だけキャッシュ保存し URI を返す
+ */
+private fun saveShareBitmapToCache(context: Context, bitmap: Bitmap): Uri? {
+    return try {
+        val shareFile = File(context.cacheDir, "last_shelf_share.jpg")
+        FileOutputStream(shareFile).use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+        }
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", shareFile)
+    } catch (e: Exception) {
+        Log.e("BookStock", "共有用画像キャッシュ保存エラー: ${e.message}", e)
+        null
+    }
+}
+
+/**
+ * テキストを端末のクリップボードへコピーする
+ */
+private fun copyTextToClipboard(context: Context, text: String) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    val clip = ClipData.newPlainText("book_query", text)
+    clipboard.setPrimaryClip(clip)
+}
+
+/**
+ * 撮影画像と質問テキストを外部アプリ（Googleレンズ/Gemini等）の共有シートへ渡す
+ */
+private fun shareImageWithPrompt(context: Context, imageUri: Uri, promptText: String) {
+    try {
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "image/jpeg"
+            putExtra(Intent.EXTRA_STREAM, imageUri)
+            putExtra(Intent.EXTRA_TEXT, promptText)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(shareIntent, "画像と質問を送るアプリを選択")
+        context.startActivity(chooser)
+    } catch (e: Exception) {
+        Log.e("BookStock", "画像共有起動エラー: ${e.message}", e)
+        Toast.makeText(context, "共有画面を開けませんでした: ${e.message}", Toast.LENGTH_SHORT).show()
     }
 }
