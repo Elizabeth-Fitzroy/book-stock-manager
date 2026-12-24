@@ -67,6 +67,19 @@ class GoogleAuthHelper(private val context: Context) {
     }
 
     /**
+     * キャッシュされた古いOAuthアクセストークンを破棄する
+     * 401エラー（期限切れ・無効化）発生時に再取得する前に呼び出す
+     */
+    suspend fun clearToken(token: String) = withContext(Dispatchers.IO) {
+        try {
+            GoogleAuthUtil.clearToken(context, token)
+            Log.d("GoogleAuthHelper", "OAuthトークンのキャッシュを破棄しました")
+        } catch (e: Exception) {
+            Log.w("GoogleAuthHelper", "OAuthトークン破棄エラー: ${e.message}")
+        }
+    }
+
+    /**
      * 指定されたGoogleアカウントのOAuthアクセストークンを取得
      * 初回権限許可が必要な場合は NeedConsent(intent) を返します
      */

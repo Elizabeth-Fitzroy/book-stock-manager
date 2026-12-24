@@ -283,13 +283,75 @@ class StockProvider(
     private fun processLedgerRows(rows: List<List<String>>): List<StockItem> {
         if (rows.size < 2) return emptyList()
 
+        // 1行目のヘッダー文字列（ラベル）から各列のインデックスを動的に判定する
+        // CSV先頭に付くBOM(\uFEFF)を除去し、前後空白と大小文字を正規化して比較する
+        val header = rows[0].map { it.removePrefix("\uFEFF").trim().lowercase() }
+        val usedIndices = mutableSetOf<Int>()
+        fun findColIndex(
+            candidates: List<String>,
+            exclude: List<String> = emptyList()
+        ): Int {
+            // 1. まず完全一致を優先して探索する（割当済みの列はスキップ）
+            for (c in candidates) {
+                val target = c.lowercase()
+                val exact = header.indices.firstOrNull { idx ->
+                    idx !in usedIndices && header[idx] == target
+                }
+                if (exact != null) {
+                    usedIndices.add(exact)
+                    return exact
+                }
+            }
+            // 2. 完全一致がなければ部分一致で探索する（除外語・割当済みの列はスキップ）
+            for (c in candidates) {
+                val target = c.lowercase()
+                val partial = header.indices.firstOrNull { idx ->
+                    val label = header[idx]
+                    idx !in usedIndices &&
+                        label.contains(target) &&
+                        exclude.none { label.contains(it.lowercase()) }
+                }
+                if (partial != null) {
+                    usedIndices.add(partial)
+                    return partial
+                }
+            }
+            return -1
+        }
+
+        val isbnIdx = findColIndex(listOf("isbn"))
+        val authorIdx = findColIndex(listOf("著者", "author"))
+        val seriesIdx = findColIndex(listOf("シリーズ", "series"))
+        // サブタイトルを先に確定し、書名（タイトル）の部分一致による誤マッチを防ぐ
+        val subTitleIdx = findColIndex(listOf("subtitle", "サブタイトル", "副題"))
+        val titleIdx = findColIndex(
+            candidates = listOf("書名", "タイトル", "title"),
+            exclude = listOf("subtitle", "サブタイトル", "副題")
+        )
+        // 「巻」単体は他列名に含まれやすいため、「巻数」等より優先度を下げる
+        val volIdx = findColIndex(listOf("vol", "巻数", "volume", "巻"))
+        val conditionIdx = findColIndex(listOf("コンディション", "condition", "状態"))
+        val statusIdx = findColIndex(listOf("ステータス", "status"))
+
+        Log.d("BookStock", "ヘッダー列マッピング: isbn=$isbnIdx, author=$authorIdx, series=$seriesIdx, title=$titleIdx, vol=$volIdx, sub=$subTitleIdx, cond=$conditionIdx, status=$statusIdx")
+        // 主要列が未検出の場合、将来のラベル変更にすぐ気付けるよう警告ログを出力する
+        val missingColumns = buildList {
+            if (isbnIdx < 0) add("ISBN")
+            if (titleIdx < 0) add("書名")
+            if (volIdx < 0) add("Vol")
+            if (conditionIdx < 0) add("コンディション")
+            if (statusIdx < 0) add("ステータス")
+        }
+        if (missingColumns.isNotEmpty()) {
+            Log.w("BookStock", "未検出の主要列があります: $missingColumns / 実際のヘッダー: ${rows[0]}")
+        }
+
         val rawRows = mutableListOf<RawLedgerRow>()
         var soldExcluded = 0
         var shortCols = 0
         var blankRows = 0
         val statusMap = mutableMapOf<String, Int>()
 
-        // 0:仕入れID, 1:ISBN, 2:著者, 3:シリーズ, 4:書名, 5:Subtitle, 6:コンディション, ..., 10:ステータス
         for (i in 1 until rows.size) {
             val cols = rows[i]
             if (i in 1060..1070) {
@@ -299,18 +361,22 @@ class StockProvider(
                 blankRows++
                 continue
             }
-            if (cols.size < 5 || (cols.getOrElse(4) { "" }.isBlank() && cols.getOrElse(1) { "" }.isBlank())) {
+
+            val rawTitle = if (titleIdx >= 0) cols.getOrElse(titleIdx) { "" } else ""
+            val rawIsbn = if (isbnIdx >= 0) cols.getOrElse(isbnIdx) { "" } else ""
+            if (rawTitle.isBlank() && rawIsbn.isBlank()) {
                 shortCols++
                 continue
             }
 
-            val isbn = cols.getOrElse(1) { "" }.replace(Regex("[^0-9X]"), "")
-            val author = cols.getOrElse(2) { "" }
-            val seriesTitle = cols.getOrElse(3) { "" }
-            val title = cols.getOrElse(4) { "" }
-            val subTitle = cols.getOrElse(5) { "" }
-            var condition = cols.getOrElse(6) { "" }.trim()
-            val status = cols.getOrElse(10) { "" }.trim()
+            val isbn = rawIsbn.replace(Regex("[^0-9X]"), "")
+            val author = if (authorIdx >= 0) cols.getOrElse(authorIdx) { "" } else ""
+            val seriesTitle = if (seriesIdx >= 0) cols.getOrElse(seriesIdx) { "" } else ""
+            val title = rawTitle
+            val volFromCol = if (volIdx >= 0) cols.getOrElse(volIdx) { "" }.trim() else ""
+            val subTitle = if (subTitleIdx >= 0) cols.getOrElse(subTitleIdx) { "" } else ""
+            var condition = if (conditionIdx >= 0) cols.getOrElse(conditionIdx) { "" }.trim() else ""
+            val status = if (statusIdx >= 0) cols.getOrElse(statusIdx) { "" }.trim() else ""
 
             val normStatus = if (status.isBlank()) "(空欄)" else status
             statusMap[normStatus] = (statusMap[normStatus] ?: 0) + 1
@@ -326,9 +392,13 @@ class StockProvider(
                 condition = "D"
             }
 
-            // タイトルと巻数の決定
+            // タイトルと巻数の決定（Vol列があれば優先し、空欄時はタイトル等から抽出）
             var resolvedTitle = cleanTitleForGroup(title)
-            var resolvedVolume = extractVolume(title, subTitle)
+            var resolvedVolume = if (volFromCol.isNotBlank()) {
+                VolumeUtils.normalizeVolume(volFromCol) ?: volFromCol
+            } else {
+                extractVolume(title, subTitle)
+            }
             var resolvedSubTitle = subTitle
 
             // seriesTitle から巻数を分離する汎用ロジック
@@ -349,7 +419,10 @@ class StockProvider(
 
                 if (isValidSplit) {
                     resolvedTitle = seriesBase
-                    resolvedVolume = seriesVolNum.toString()
+                    // Vol列に値がある場合はそちらを優先し、空欄時のみseriesTitle由来の巻数を使う
+                    if (volFromCol.isBlank()) {
+                        resolvedVolume = seriesVolNum.toString()
+                    }
                     if (resolvedSubTitle.isBlank()) {
                         resolvedSubTitle = title // "1.旅の仲間 上1" などをサブタイトルへ
                     }
@@ -375,11 +448,12 @@ class StockProvider(
             )
         }
 
-        // 作品名 + 巻数ごとに集約
+        // 作品名 + 巻数 + 著者名ごとに集約（小説版とコミック版等の同一タイトル別著者を分離）
         val grouped = rawRows.groupBy {
             val baseTitle = cleanTitleForGroup(it.title)
             val vol = it.volume ?: ""
-            "${baseTitle}___${vol}"
+            val authorKey = it.author.trim().lowercase()
+            "${baseTitle}___${vol}___${authorKey}"
         }
 
         lastSyncStats = SyncStats(

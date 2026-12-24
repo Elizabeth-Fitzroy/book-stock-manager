@@ -67,15 +67,18 @@ object VolumeUtils {
      * 例: "獣の奏者 Ⅰ" -> "獣の奏者", "獣の奏者1" -> "獣の奏者"
      */
     fun cleanTitleForGroup(title: String): String {
-        return title
-            // ローマ数字末尾（例: 獣の奏者 Ⅰ, 獣の奏者 IV）
-            .replace(Regex("\\s*[（(［\\[【<＜]?(?:[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ]|(?:I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII))[）)］\\]】>＞]?\\s*$", RegexOption.IGNORE_CASE), "")
-            // 算用数字末尾（例: 01, 1巻）
-            .replace(Regex("\\s*(?:第)?\\s*0?\\d+\\s*(?:巻|話)?$"), "")
+        val cleaned = title
+            // Unicodeローマ数字末尾（例: 獣の奏者Ⅰ, 獣の奏者 Ⅳ）
+            .replace(Regex("\\s*[（(［\\[【<＜]?[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩⅪⅫ][）)］\\]】>＞]?\\s*$"), "")
+            // 半角英字ローマ数字末尾は前にスペースまたは開きカッコがあるときのみ（"22X"等を保護）
+            .replace(Regex("(?:\\s+|[（(［\\[【<＜])(?:I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII)[）)］\\]】>＞]?\\s*$", RegexOption.IGNORE_CASE), "")
+            // 算用数字末尾（例: 01, 1巻。ただし "1Q84" 等、半角英数字直後の数字はタイトルの一部として保護）
+            .replace(Regex("(?:\\s+|(?<![A-Za-z0-9]))(?:第)?\\s*0?\\d+\\s*(?:巻|話)?$"), "")
             // 上下中巻末尾
             .replace(Regex("\\s*[（(]?\\s*(?:上|下|中)巻?\\s*[）)]?$"), "")
             // 漢数字末尾（例: 第一巻, 一）
             .replace(Regex("\\s*[（(]?(?:第)?\\s*[一二三四五六七八九十]+\\s*(?:巻|話)?[）)]?$"), "")
             .trim()
+        return cleaned.ifEmpty { title.trim() }
     }
 }

@@ -196,7 +196,28 @@ fun MainScreen(
                 }
             }
 
-            val res = stockProvider.syncFromSheet(token)
+            var res = stockProvider.syncFromSheet(token)
+            // 401エラー（トークン期限切れ・無効化）の場合は古いキャッシュを破棄して1度だけリトライ
+            if (res.isFailure && token != null && res.exceptionOrNull()?.message?.contains("401") == true) {
+                Log.w("BookStock", "401エラーを検出したため、OAuthトークンを破棄して再取得します")
+                loadingMessage = "認証トークンを更新中..."
+                googleAuthHelper.clearToken(token)
+                when (val retryTokenRes = googleAuthHelper.fetchToken(currentAccount)) {
+                    is TokenResult.Success -> {
+                        token = retryTokenRes.token
+                        loadingMessage = "Google Sheets API (v4) から再取得中..."
+                        res = stockProvider.syncFromSheet(token)
+                    }
+                    is TokenResult.NeedConsent -> {
+                        isLoading = false
+                        consentLauncher.launch(retryTokenRes.intent)
+                        return@launch
+                    }
+                    is TokenResult.Error -> {
+                        Log.e("BookStock", "トークン再取得エラー: ${retryTokenRes.message}")
+                    }
+                }
+            }
             isLoading = false
             if (res.isSuccess) {
                 stockCount = res.getOrDefault(0)
